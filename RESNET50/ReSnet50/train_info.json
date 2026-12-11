@@ -1,0 +1,27 @@
+{
+  "stage1_min": 11.5,
+  "stage2_min": 64.1,
+  "best_val_f1": 0.9637,
+  "best_val_acc": 0.9638,
+  "best_epoch_phase2": 23,
+  "train_images": 22043,
+  "phase1_bn": "eval",
+  "seed": 42,
+  "p1_epochs": 5,
+  "p2_epochs": 25,
+  "config": {
+    "lrs": {
+      "stem": 1e-05,
+      "layer1": 1e-05,
+      "layer2": 2e-05,
+      "layer3": 5e-05,
+      "layer4": 0.0001,
+      "fc": 0.001
+    },
+    "weight_decay": 0.0001,
+    "dropout": 0.3,
+    "aug": "rrc",
+    "class_weights": false,
+    "label_smoothing": 0.1
+  }
+}

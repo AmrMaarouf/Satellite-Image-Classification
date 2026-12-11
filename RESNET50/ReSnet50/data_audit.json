@@ -1,0 +1,16 @@
+{
+  "rows": {
+    "train": 22043,
+    "val": 4725,
+    "test": 4725
+  },
+  "duplicates_inside": {
+    "train": 0,
+    "val": 0,
+    "test": 0
+  },
+  "overlap_train_val": 0,
+  "overlap_train_test": 0,
+  "overlap_val_test": 1,
+  "cleaning": "not re-run in this session (saved clean split loaded)"
+}
