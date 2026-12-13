@@ -1,0 +1,8 @@
+outputs/
+mlruns/
+api_web_safari/
+*.h5
+*.keras
+*.pth
+*.zip
+__pycache__/

@@ -1,225 +1,277 @@
 """
 gradcam_utils.py
-Grad-CAM reusable for: ResNet50, ViT (timm / HF / torchvision), SVM (RBF) on top of CNN features.
+Pure TensorFlow / Keras Grad-CAM utilities for:
+- ResNet50 (tf.keras.applications.ResNet50, flat or nested backbone)
+- ViT (transformers.TFViTForImageClassification with tf-keras)
 
-Install (once, in a notebook cell, then restart the kernel):
-    %pip install torch torchvision matplotlib numpy scikit-learn
-
-Usage (save this file as gradcam_utils.py next to your notebook, DON'T paste it in a cell):
-    from gradcam_utils import *
+Usage:
+    from gradcam_utils import make_gradcam, overlay_cam, show_gradcam, show_gradcam_comparison
 """
+
 import numpy as np
-
-try:
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-except ModuleNotFoundError as e:
-    raise ModuleNotFoundError(
-        "PyTorch is not installed in this Python environment.\n"
-        "Run in a notebook cell:  %pip install torch torchvision\n"
-        "then restart the kernel (Kernel > Restart) and run again."
-    ) from e
-
+import tensorflow as tf
 import matplotlib.pyplot as plt
 
 
-# ----------------------------------------------------------------------
-# 1) Core Grad-CAM (works with any model + any target layer)
-# ----------------------------------------------------------------------
+def _normalize_cams(cam):
+    """Min-max normalize a (B, H, W) tensor/array to [0, 1]."""
+    cam = tf.cast(cam, tf.float32)
+    mn = tf.reduce_min(cam, axis=(1, 2), keepdims=True)
+    mx = tf.reduce_max(cam, axis=(1, 2), keepdims=True)
+    return ((cam - mn) / (mx - mn + 1e-8)).numpy()
+
+
+def _find_resnet_backbone(model, target_layer_name):
+    """Return (submodel_or_None, submodel_index_or_None, layer_name)."""
+    try:
+        model.get_layer(target_layer_name)
+        return None, None, target_layer_name
+    except ValueError:
+        for idx, layer in enumerate(model.layers):
+            if isinstance(layer, tf.keras.Model):
+                try:
+                    layer.get_layer(target_layer_name)
+                    return layer, idx, target_layer_name
+                except ValueError:
+                    continue
+    raise ValueError(
+        f"Could not find layer '{target_layer_name}' in model or nested submodels."
+    )
+
+
 class GradCAM:
-    def __init__(self, model, target_layer, reshape_transform=None):
-        self.model = model.eval()
-        self.reshape_transform = reshape_transform
-        self.acts, self.grads = None, None
-        self._h = target_layer.register_forward_hook(self._forward_hook)
+    """TensorFlow Grad-CAM supporting Keras ResNet50 and HF TFViTForImageClassification."""
 
-    def _forward_hook(self, module, inp, out):
-        self.acts = out
-        if out.requires_grad:
-            out.register_hook(lambda g: setattr(self, "grads", g))
+    def __init__(self, model, kind="resnet", target_layer="conv5_block3_out", image_size=(224, 224)):
+        self.model = model
+        self.kind = kind.lower()
+        self.target_layer = target_layer
+        self.image_size = image_size
+        self._resnet_grad_model = None
+        self._nested_info = None
 
-    def remove(self):
-        self._h.remove()
-
-    def __call__(self, x, class_idx=None):
-        """x: (B,C,H,W) tensor. Returns cam (B,H,W) in [0,1], class_idx (B,)"""
-        self.model.zero_grad()
-        x = x.clone().requires_grad_(True)
-        with torch.enable_grad():
-            out = self.model(x)
-            if hasattr(out, "logits"):          # HuggingFace
-                out = out.logits
-            if class_idx is None:
-                class_idx = out.argmax(1)
-            elif isinstance(class_idx, int):
-                class_idx = torch.full((x.size(0),), class_idx, device=x.device)
-            score = out.gather(1, class_idx.view(-1, 1)).sum()
-            score.backward()
-
-        acts, grads = self.acts, self.grads
-        if self.reshape_transform is not None:
-            acts, grads = self.reshape_transform(acts), self.reshape_transform(grads)
-
-        weights = grads.mean(dim=(2, 3), keepdim=True)
-        cam = F.relu((weights * acts).sum(1, keepdim=True))
-        cam = F.interpolate(cam, size=x.shape[-2:], mode="bilinear", align_corners=False)[:, 0]
-        mn = cam.amin(dim=(1, 2), keepdim=True)
-        mx = cam.amax(dim=(1, 2), keepdim=True)
-        cam = (cam - mn) / (mx - mn + 1e-8)
-        return cam.detach().cpu().numpy(), class_idx.detach().cpu()
-
-
-# ----------------------------------------------------------------------
-# 2) Target layers + reshape for ViT
-# ----------------------------------------------------------------------
-def vit_reshape_transform(t):
-    """(B, 1+N, C) -> (B, C, h, w). Drops CLS token."""
-    n = t.shape[1] - 1
-    s = int(n ** 0.5)
-    t = t[:, -s * s:, :].reshape(t.size(0), s, s, t.size(2))
-    return t.permute(0, 3, 1, 2)
-
-
-def get_target_layer(model, kind):
-    """kind: 'resnet' | 'timm_vit' | 'hf_vit' | 'tv_vit'"""
-    if kind == "resnet":      # torchvision / timm ResNet50
-        return model.layer4[-1]
-    if kind == "timm_vit":
-        return model.blocks[-1].norm1
-    if kind == "hf_vit":
-        return model.vit.encoder.layer[-1].layernorm_before
-    if kind == "tv_vit":
-        return model.encoder.layers[-1].ln_1
-    raise ValueError(kind)
-
-
-def make_gradcam(model, kind):
-    layer = get_target_layer(model, kind)
-    rt = vit_reshape_transform if kind.endswith("vit") else None
-    return GradCAM(model, layer, rt)
-
-
-# ----------------------------------------------------------------------
-# 3) SVM (RBF) -> differentiable torch version
-#    Grad-CAM على SVM بيشتغل بس لو الـ SVM واخد features من CNN backbone.
-#    Pipeline: image -> backbone -> (Scaler/PCA) -> SVC(rbf)
-# ----------------------------------------------------------------------
-class TorchRBFSVM(nn.Module):
-    """Converts a fitted sklearn Pipeline([StandardScaler?, PCA?, SVC(rbf)]) to torch."""
-
-    def __init__(self, pipe):
-        super().__init__()
-        steps = pipe.steps if hasattr(pipe, "steps") else [("svc", pipe)]
-        self.ops = []
-        for i, (_, s) in enumerate(steps[:-1]):
-            name = s.__class__.__name__
-            if name == "StandardScaler":
-                self.register_buffer(f"a{i}", torch.tensor(s.mean_, dtype=torch.float32))
-                self.register_buffer(f"b{i}", torch.tensor(s.scale_, dtype=torch.float32))
-                self.ops.append(("scale", i))
-            elif name == "PCA":
-                assert not s.whiten, "PCA whiten=True not supported"
-                self.register_buffer(f"a{i}", torch.tensor(s.mean_, dtype=torch.float32))
-                self.register_buffer(f"b{i}", torch.tensor(s.components_, dtype=torch.float32))
-                self.ops.append(("pca", i))
+        if self.kind == "resnet":
+            sub, sub_idx, lname = _find_resnet_backbone(model, target_layer)
+            if sub is None:
+                self._resnet_grad_model = tf.keras.Model(
+                    inputs=model.inputs,
+                    outputs=[model.get_layer(lname).output, model.output],
+                )
             else:
-                raise ValueError(f"Unsupported step: {name}")
+                conv_model = tf.keras.Model(
+                    inputs=sub.inputs,
+                    outputs=[sub.get_layer(lname).output, sub.output],
+                )
+                head_layers = model.layers[sub_idx + 1 :]
+                self._nested_info = (conv_model, head_layers)
+        elif self.kind == "vit":
+            if not (hasattr(model, "vit") and hasattr(model, "classifier")):
+                raise ValueError("ViT model must expose .vit and .classifier (TFViTForImageClassification).")
+        else:
+            raise ValueError(f"Unsupported kind '{kind}'. Expected 'resnet' or 'vit'.")
 
-        svc = steps[-1][1]
-        assert svc.kernel == "rbf", "Only RBF kernel supported"
-        self.gamma = float(svc._gamma)
-        self.n_classes = len(svc.classes_)
-        self.register_buffer("sv", torch.tensor(svc.support_vectors_, dtype=torch.float32))
-        self.register_buffer("dual", torch.tensor(svc.dual_coef_, dtype=torch.float32))
-        self.register_buffer("b", torch.tensor(svc.intercept_, dtype=torch.float32))
-        self.n_support = svc.n_support_.tolist()
+    def _call_resnet(self, x, class_idx=None):
+        x = tf.cast(x, tf.float32)
+        with tf.GradientTape() as tape:
+            if self._resnet_grad_model is not None:
+                conv_out, logits = self._resnet_grad_model(x, training=False)
+            else:
+                conv_model, head_layers = self._nested_info
+                conv_out, feat = conv_model(x, training=False)
+                out = feat
+                for layer in head_layers:
+                    out = layer(out, training=False)
+                logits = out
 
-    def forward(self, z):
-        for kind, i in self.ops:
-            a, b = getattr(self, f"a{i}"), getattr(self, f"b{i}")
-            z = (z - a) / b if kind == "scale" else (z - a) @ b.T
+            probs = tf.nn.softmax(logits, axis=-1)
+            if class_idx is None:
+                class_idx_t = tf.argmax(logits, axis=-1, output_type=tf.int32)
+            elif isinstance(class_idx, (int, np.integer)):
+                class_idx_t = tf.fill([tf.shape(x)[0]], int(class_idx))
+            else:
+                class_idx_t = tf.cast(class_idx, tf.int32)
 
-        d2 = (z ** 2).sum(1, keepdim=True) + (self.sv ** 2).sum(1) - 2 * z @ self.sv.T
-        K = torch.exp(-self.gamma * d2.clamp(min=0))          # (B, n_SV)
+            score = tf.gather(logits, class_idx_t, batch_dims=1)
+            loss = tf.reduce_sum(score)
 
-        if self.n_classes == 2:
-            d = K @ self.dual[0] + self.b[0]
-            return torch.stack([-d, d], dim=1)
+        grads = tape.gradient(loss, conv_out)
+        weights = tf.reduce_mean(grads, axis=(1, 2), keepdims=True)
+        cam = tf.nn.relu(tf.reduce_sum(weights * conv_out, axis=-1))
+        cam = tf.image.resize(cam[..., tf.newaxis], self.image_size, method="bilinear")[..., 0]
+        return _normalize_cams(cam), class_idx_t.numpy(), probs.numpy()
 
-        # multiclass one-vs-one -> per-class score
-        starts = np.cumsum([0] + self.n_support)
-        scores = torch.zeros(z.size(0), self.n_classes, device=z.device)
-        k = 0
-        for i in range(self.n_classes):
-            for j in range(i + 1, self.n_classes):
-                si, ei, sj, ej = starts[i], starts[i + 1], starts[j], starts[j + 1]
-                d = (K[:, si:ei] @ self.dual[j - 1, si:ei]
-                     + K[:, sj:ej] @ self.dual[i, sj:ej] + self.b[k])
-                scores[:, i] += d
-                scores[:, j] -= d
-                k += 1
-        return scores
+    def _call_vit(self, x, class_idx=None):
+        x = tf.cast(x, tf.float32)
+        # Ensure NCHW (B, 3, H, W) expected by TFViTForImageClassification
+        if x.shape.rank == 4 and x.shape[-1] == 3 and x.shape[1] != 3:
+            x = tf.transpose(x, perm=[0, 3, 1, 2])
+
+        # Run up to the penultimate encoder block so gradients w.r.t. patch tokens are non-zero
+        h = self.model.vit.embeddings(x, training=False)
+        for layer in self.model.vit.encoder.layer[:-1]:
+            h = layer(h, training=False)[0]
+
+        with tf.GradientTape() as tape:
+            tape.watch(h)
+            last_hidden = self.model.vit.encoder.layer[-1](h, training=False)[0]
+            seq_out = self.model.vit.layernorm(last_hidden)
+            logits = self.model.classifier(seq_out[:, 0, :])
+            probs = tf.nn.softmax(logits, axis=-1)
+
+            if class_idx is None:
+                class_idx_t = tf.argmax(logits, axis=-1, output_type=tf.int32)
+            elif isinstance(class_idx, (int, np.integer)):
+                class_idx_t = tf.fill([tf.shape(x)[0]], int(class_idx))
+            else:
+                class_idx_t = tf.cast(class_idx, tf.int32)
+
+            score = tf.gather(logits, class_idx_t, batch_dims=1)
+            loss = tf.reduce_sum(score)
+
+        grads = tape.gradient(loss, h)
+        # Drop CLS token at index 0 and reshape 196 patch tokens -> 14x14 spatial map
+        acts = h[:, 1:, :]
+        g = grads[:, 1:, :]
+        n_patches = int(acts.shape[1])
+        side = int(round(n_patches ** 0.5))
+        c = int(acts.shape[2])
+
+        acts_2d = tf.reshape(acts, (-1, side, side, c))
+        grads_2d = tf.reshape(g, (-1, side, side, c))
+        weights = tf.reduce_mean(grads_2d, axis=(1, 2), keepdims=True)
+        cam = tf.nn.relu(tf.reduce_sum(weights * acts_2d, axis=-1))
+        cam = tf.image.resize(cam[..., tf.newaxis], self.image_size, method="bilinear")[..., 0]
+        return _normalize_cams(cam), class_idx_t.numpy(), probs.numpy()
+
+    def __call__(self, x, class_idx=None, return_probs=False):
+        """
+        Compute Grad-CAM heatmaps.
+        Args:
+            x: batch tensor/array matching the model's expected preprocessing.
+            class_idx: optional target class index (int or 1D array). Defaults to argmax.
+            return_probs: if True, returns (cams, pred_idx, probs); else (cams, pred_idx).
+        """
+        if self.kind == "resnet":
+            cams, preds, probs = self._call_resnet(x, class_idx)
+        else:
+            cams, preds, probs = self._call_vit(x, class_idx)
+        if return_probs:
+            return cams, preds, probs
+        return cams, preds
 
 
-class FeatureSVM(nn.Module):
-    """image -> backbone features -> SVM scores. Pass it to GradCAM as `model`."""
-
-    def __init__(self, backbone, fitted_pipe):
-        super().__init__()
-        self.backbone = backbone
-        self.svm = TorchRBFSVM(fitted_pipe)
-
-    def forward(self, x):
-        f = self.backbone(x)
-        if f.ndim > 2:
-            f = f.flatten(1)
-        return self.svm(f)
+def make_gradcam(model, kind="resnet", target_layer="conv5_block3_out", image_size=(224, 224)):
+    """Factory helper matching the team's gradcam_utils interface."""
+    return GradCAM(model=model, kind=kind, target_layer=target_layer, image_size=image_size)
 
 
-def make_gradcam_svm(backbone, fitted_pipe, kind="resnet", device="cpu"):
+def overlay_cam(img_rgb, cam, alpha=0.45, cmap_name="turbo"):
     """
-    backbone: ResNet50 with fc = nn.Identity() (نفس اللي استخرجت منه features للـ SVM)
-    Returns (GradCAM, wrapped_model)
+    Overlay a [0, 1] Grad-CAM heatmap onto an RGB image.
+    Args:
+        img_rgb: HxWx3 uint8 [0..255] or float [0..1].
+        cam: HxW float [0..1].
+    Returns:
+        HxWx3 float32 image in [0, 1].
     """
-    model = FeatureSVM(backbone, fitted_pipe).to(device).eval()
-    layer = get_target_layer(backbone, kind)
-    rt = vit_reshape_transform if kind.endswith("vit") else None
-    return GradCAM(model, layer, rt), model
+    img = np.asarray(img_rgb, dtype=np.float32)
+    if img.max() > 1.5:
+        img = img / 255.0
+    img = np.clip(img, 0.0, 1.0)
+    heat = plt.get_cmap(cmap_name)(np.clip(cam, 0.0, 1.0))[..., :3].astype(np.float32)
+    return np.clip((1.0 - alpha) * img + alpha * heat, 0.0, 1.0)
 
 
-# ----------------------------------------------------------------------
-# 4) Visualization
-# ----------------------------------------------------------------------
-def overlay_cam(img, cam, alpha=0.45):
-    """img: HxWx3 float [0,1]; cam: HxW [0,1]"""
-    heat = plt.get_cmap("jet")(cam)[..., :3]
-    return np.clip((1 - alpha) * img + alpha * heat, 0, 1)
+def show_gradcam(
+    cammer,
+    images_rgb,
+    model_inputs,
+    class_names=None,
+    true_labels=None,
+    class_idx=None,
+    max_images=8,
+    alpha=0.45,
+    cmap_name="turbo",
+    title="",
+):
+    """Display original images alongside Grad-CAM overlays."""
+    n = min(len(images_rgb), max_images)
+    cams, preds, probs = cammer(model_inputs[:n], class_idx=class_idx, return_probs=True)
 
-
-def denormalize(x, mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)):
-    """x: (C,H,W) tensor -> HxWx3 numpy [0,1]"""
-    m = torch.tensor(mean).view(3, 1, 1)
-    s = torch.tensor(std).view(3, 1, 1)
-    return (x.cpu() * s + m).permute(1, 2, 0).clamp(0, 1).numpy()
-
-
-def show_gradcam(cammer, x, class_names=None, mean=(0.485, 0.456, 0.406),
-                 std=(0.229, 0.224, 0.225), class_idx=None, max_images=8, title=""):
-    """x: batch tensor (B,C,H,W) on same device as model."""
-    cams, preds = cammer(x, class_idx)
-    n = min(len(x), max_images)
-    fig, ax = plt.subplots(2, n, figsize=(2.6 * n, 5.4), squeeze=False)
+    fig, ax = plt.subplots(2, n, figsize=(3.0 * n, 6.2), squeeze=False)
     for i in range(n):
-        img = denormalize(x[i], mean, std)
-        lbl = class_names[preds[i]] if class_names else int(preds[i])
-        ax[0, i].imshow(img); ax[0, i].set_title(str(lbl), fontsize=9)
-        ax[1, i].imshow(overlay_cam(img, cams[i]))
-        ax[0, i].axis("off"); ax[1, i].axis("off")
-    fig.suptitle(title)
-    plt.tight_layout(); plt.show()
+        rgb = np.asarray(images_rgb[i], dtype=np.float32)
+        if rgb.max() > 1.5:
+            rgb = rgb / 255.0
+        rgb = np.clip(rgb, 0.0, 1.0)
+
+        pred_name = class_names[preds[i]] if class_names is not None else str(int(preds[i]))
+        conf = probs[i, preds[i]] * 100.0
+        top_title = f"True: {class_names[true_labels[i]] if class_names is not None else true_labels[i]}" if true_labels is not None else f"Sample {i}"
+        color = "green" if (true_labels is None or int(preds[i]) == int(true_labels[i])) else "red"
+
+        ax[0, i].imshow(rgb)
+        ax[0, i].set_title(top_title, fontsize=9)
+        ax[0, i].axis("off")
+
+        ax[1, i].imshow(overlay_cam(rgb, cams[i], alpha=alpha, cmap_name=cmap_name))
+        ax[1, i].set_title(f"Pred: {pred_name} ({conf:.1f}%)", fontsize=9, color=color)
+        ax[1, i].axis("off")
+
+    if title:
+        fig.suptitle(title, fontsize=13, y=1.02)
+    plt.tight_layout()
+    plt.show()
     return cams, preds
 
 
-# NOTE: install once from the terminal (not inside the .py file):
-#   pip install torch torchvision matplotlib scikit-learn
+def show_gradcam_comparison(
+    cammer_resnet,
+    cammer_vit,
+    images_rgb,
+    x_resnet,
+    x_vit,
+    class_names,
+    true_labels,
+    max_images=6,
+    alpha=0.48,
+    title="ResNet50 vs ViT Grad-CAM Comparison",
+):
+    """Plot a 3-row comparison: Original, ResNet50 Grad-CAM, and ViT Grad-CAM."""
+    n = min(len(images_rgb), max_images)
+    r_cams, r_preds, r_probs = cammer_resnet(x_resnet[:n], return_probs=True)
+    v_cams, v_preds, v_probs = cammer_vit(x_vit[:n], return_probs=True)
+
+    fig, ax = plt.subplots(3, n, figsize=(3.2 * n, 9.5), squeeze=False)
+    for i in range(n):
+        rgb = np.asarray(images_rgb[i], dtype=np.float32)
+        if rgb.max() > 1.5:
+            rgb = rgb / 255.0
+        rgb = np.clip(rgb, 0.0, 1.0)
+        t_lbl = int(true_labels[i])
+
+        ax[0, i].imshow(rgb)
+        ax[0, i].set_title(f"True: {class_names[t_lbl]}", fontsize=9, fontweight="bold")
+        ax[0, i].axis("off")
+
+        r_c = "green" if int(r_preds[i]) == t_lbl else "red"
+        ax[1, i].imshow(overlay_cam(rgb, r_cams[i], alpha=alpha))
+        ax[1, i].set_title(
+            f"ResNet50: {class_names[r_preds[i]]} ({r_probs[i, r_preds[i]]*100:.1f}%)",
+            fontsize=8.5,
+            color=r_c,
+        )
+        ax[1, i].axis("off")
+
+        v_c = "green" if int(v_preds[i]) == t_lbl else "red"
+        ax[2, i].imshow(overlay_cam(rgb, v_cams[i], alpha=alpha))
+        ax[2, i].set_title(
+            f"ViT: {class_names[v_preds[i]]} ({v_probs[i, v_preds[i]]*100:.1f}%)",
+            fontsize=8.5,
+            color=v_c,
+        )
+        ax[2, i].axis("off")
+
+    fig.suptitle(title, fontsize=13, y=1.01)
+    plt.tight_layout()
+    plt.show()
