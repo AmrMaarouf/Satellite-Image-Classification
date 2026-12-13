@@ -1,0 +1,6 @@
+experiment,group,layer4_lr,fc_lr,weight_decay,dropout,augmentation,class_weights,epochs_run,best_epoch,val_f1,val_acc,train_acc,train_minus_val_acc,minutes,checkpoint,delta_f1_vs_baseline,verdict
+baseline_15,reference,0.0001,0.001,0.0001,0.3,rrc,False,15,13,0.9614,0.9615,0.9918,0.0303,32.7,ResNet50/experiments/baseline_15/best.pth,0.0,reference
+A,hyperparameters,0.0002,0.001,0.0001,0.3,rrc,False,15,13,0.9635,0.9636,0.9933,0.0297,32.6,ResNet50/experiments/A/best.pth,0.0021,within noise
+B,hyperparameters,0.0001,0.001,0.01,0.5,rrc,False,15,11,0.9616,0.9617,0.9841,0.0224,32.7,ResNet50/experiments/B/best.pth,0.0002,within noise
+aug_resize_crop,augmentation,0.0001,0.001,0.0001,0.3,resize_crop,False,15,12,0.9637,0.9638,0.9925,0.0287,30.1,ResNet50/experiments/aug_resize_crop/best.pth,0.0023,within noise
+aug_flips_only,augmentation,0.0001,0.001,0.0001,0.3,flips_only,False,15,10,0.958,0.9579,0.9976,0.0397,28.3,ResNet50/experiments/aug_flips_only/best.pth,-0.0034,within noise
