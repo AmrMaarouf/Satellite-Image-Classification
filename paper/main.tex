@@ -1,0 +1,262 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+% Macro for pending values from the unified TensorFlow Kaggle run.
+% Replace each \tbd{...} with the final number once the run completes.
+\newcommand{\tbd}[1]{\textcolor{blue}{\textbf{[#1]}}}
+
+\begin{document}
+
+\title{Comparative Evaluation of Handcrafted Features, Convolutional Networks, and Vision Transformers for Satellite Scene Classification with Grad-CAM Interpretability}
+
+\author{
+\IEEEauthorblockN{Amr Maarouf, Layla Salama, Roaa \tbd{Last Name}, Body \tbd{Last Name}, and Karizma \tbd{Last Name}}
+\IEEEauthorblockA{Department of Electrical and Computer Engineering / Computer Science \\
+\tbd{University Name, City, Country} \\
+Email: \tbd{author@university.edu}}
+}
+
+\maketitle
+
+\begin{abstract}
+Remote sensing scene classification requires separating land-use categories that frequently share colors, textures, and spatial layouts. This paper presents a controlled comparison of three model families on the 45-class NWPU-RESISC45 dataset (31,500 RGB images) under a shared 70/15/15 stratified split and a single evaluation protocol: (i) a classical Radial Basis Function Support Vector Machine (RBF-SVM) trained on handcrafted Histogram of Oriented Gradients (HOG) and RGB color histograms reduced via Principal Component Analysis (PCA), (ii) a transfer-learned ResNet50 convolutional network, and (iii) a pretrained Vision Transformer (ViT-B/16) evaluated under both full fine-tuning and partial fine-tuning of the final two transformer blocks. On the 4,725-image held-out test set, two-stage hyperparameter tuning of the RBF-SVM achieves 61.84\% accuracy and 61.55\% macro-F1 (+3.94 percentage points over the default SVM baseline), while ResNet50 reaches 96.23\% accuracy (96.22\% macro-F1) and ViT-B/16 reaches 96.93\% accuracy (96.92\% macro-F1) with full fine-tuning and 96.06\% accuracy (96.05\% macro-F1) when tuning only 16.6\% of its parameters. A unified TensorFlow/Keras pipeline with MLflow/DagsHub experiment tracking achieves 95.83\% for ResNet50 and 95.77\% for ViT-B/16. Error analysis and Gradient-weighted Class Activation Mapping (Grad-CAM) show that all three families struggle most on architecturally similar urban scenes (\textit{church}, \textit{palace}, and \textit{medium\_residential}). Finally, the trained models and Grad-CAM saliency maps are deployed through a standalone FastAPI service that renders 3D attention-elevation views for a four-sided Pepper's Ghost pyramid display.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Satellite scene classification, NWPU-RESISC45, Support Vector Machine, ResNet50, Vision Transformer, Grad-CAM, Transfer Learning.
+\end{IEEEkeywords}
+
+% ==============================================================================
+\section{Introduction}
+% ==============================================================================
+Automatic classification of overhead satellite imagery supports land-use mapping, urban planning, and environmental monitoring. Benchmarks such as NWPU-RESISC45~\cite{cheng2017remote} are challenging because visually distinct classes may share dominant colors (e.g., \textit{freeway} and \textit{railway}), while man-made scenes exhibit large intra-class variation in scale, orientation, and background clutter (e.g., \textit{church}, \textit{palace}, and \textit{commercial\_area}).
+
+Comparing classical pipelines against modern neural architectures requires strict experimental hygiene. Differences in train/test splits, label ordering, preprocessing leakage, or evaluation code can easily obscure true architectural differences. In this work, we evaluate three distinct paradigms---handcrafted features with an RBF-SVM, a residual convolutional network (ResNet50), and a patch-based Vision Transformer (ViT-B/16)---on identical stratified splits using a single shared evaluation module.
+
+The main contributions of this study are:
+\begin{enumerate}
+    \item \textbf{Controlled three-family benchmark:} A leakage-free preprocessing and evaluation pipeline comparing RBF-SVM, ResNet50, and ViT-B/16 on the exact same 70/15/15 split of RESISC45.
+    \item \textbf{Ablations and diagnostic engineering:} Quantitative ablations on SVM feature scaling, block weighting, PCA, and two-stage grid search (including documenting a double-scaling failure mode that reduces test accuracy by 13.76 percentage points), alongside augmentation and partial fine-tuning studies for ResNet50 and ViT-B/16.
+    \item \textbf{Interpretability and interactive deployment:} TensorFlow Grad-CAM visualizations for both ResNet50 and ViT-B/16, coupled with a standalone FastAPI server that projects 3D Grad-CAM elevation surfaces onto a four-sided $45^\circ$ Pepper's Ghost pyramid.
+\end{enumerate}
+
+% ==============================================================================
+\section{Related Work}
+% ==============================================================================
+Early remote sensing scene classifiers relied on low-level handcrafted descriptors such as color histograms, SIFT, and Histogram of Oriented Gradients (HOG)~\cite{dalal2005histograms} paired with kernel classifiers such as Support Vector Machines (SVMs)~\cite{cortes1995support}. While computationally inexpensive on small datasets, handcrafted descriptors struggle to capture high-level spatial layouts across dozens of classes.
+
+Convolutional Neural Networks (CNNs) pretrained on ImageNet, particularly residual networks such as ResNet50~\cite{he2016deep}, substantially improved remote sensing accuracy by learning hierarchical spatial features~\cite{cheng2017remote}. More recently, Vision Transformers (ViT)~\cite{dosovitskiy2021image} replaced local convolutions with global self-attention over $16 \times 16$ image patches. Because ViT lacks the translation-equivariant inductive bias of CNNs, transfer learning from large-scale pretraining is essential on medium-sized datasets such as RESISC45.
+
+To interpret spatial predictions, Gradient-weighted Class Activation Mapping (Grad-CAM)~\cite{selvaraju2017grad} weights final convolutional feature maps by class-specific gradients. Adapting Grad-CAM to Vision Transformers requires extracting gradients prior to the final encoder block and reshaping the non-CLS patch tokens back into a 2D spatial grid.
+
+% ==============================================================================
+\section{Dataset and Experimental Protocol}
+% ==============================================================================
+\subsection{Dataset and Splits}
+We use the NWPU-RESISC45 dataset~\cite{cheng2017remote}, which contains 31,500 RGB satellite images ($256 \times 256$ pixels) evenly distributed across 45 scene classes (700 images per class). The dataset is partitioned once with a fixed random seed ($\text{seed}=42$) into stratified splits:
+\begin{itemize}
+    \item \textbf{Training:} 22,050 images (490 per class, 70\%),
+    \item \textbf{Validation:} 4,725 images (105 per class, 15\%),
+    \item \textbf{Test:} 4,725 images (105 per class, 15\%).
+\end{itemize}
+All splits are stored in shared Parquet manifests (\texttt{train.parquet}, \texttt{validation.parquet}, \texttt{test.parquet}) with alphabetical label encoding ($0\text{--}44$). Every fitted preprocessor (label encoder, scaler, PCA) is fitted strictly on the training split. Model selection and hyperparameter tuning use only the validation split or 3-fold cross-validation within training; the test split is evaluated once per final model.
+
+\subsection{Data Hygiene and Leakage Audit}
+An MD5 hash audit of the raw splits detected minor exact-file duplicates across splits (1 train--val overlap, 3 train--test overlaps, and 1 val--test overlap). In the ResNet50 cleaning audit, removing duplicates and cross-split overlaps from training yielded 22,043 training images with a negligible class-imbalance ratio of 1.010, confirming that class weighting is unnecessary.
+
+\subsection{Unified Evaluation Protocol}
+All models are scored with a shared evaluation module (\texttt{evaluation.py}) reporting Accuracy, Macro Precision, Macro Recall, Macro-F1, and Weighted-F1, alongside a row-normalized $45 \times 45$ confusion matrix, weakest-class F1 breakdown, and top directed confusion pairs. Because all 45 classes have equal support (105 test images each), Accuracy and Macro-Recall coincide numerically, while Macro-F1 penalizes per-class precision/recall imbalances equally.
+
+% ==============================================================================
+\section{Methodology}
+% ==============================================================================
+\subsection{Classical Pipeline: Handcrafted Features + RBF-SVM}
+Each image is resized to $128 \times 128$ pixels and converted into a 1,812-dimensional vector combining:
+\begin{enumerate}
+    \item \textbf{Grayscale HOG:} 9 orientations, $16 \times 16$ pixels per cell, $2 \times 2$ cells per block, L2-Hys normalization (1,764 features),
+    \item \textbf{RGB Color Histogram:} 16 normalized bins per channel (48 features).
+\end{enumerate}
+Because RBF kernels rely on Euclidean distances, features are standardized with \texttt{StandardScaler} (fitted on training only)~\cite{pedregosa2011scikit}. Without block weighting, the 1,764 HOG dimensions dominate the 48 color dimensions; each block is therefore scaled by $1/\sqrt{d_{\text{block}}}$. Finally, PCA retaining 95\% variance reduces dimensionality from 1,812 to 381 components.
+
+\subsubsection{Two-Stage Hyperparameter Tuning}
+Because RBF-SVM training scales super-linearly with sample size, we apply a two-stage stratified 3-fold \texttt{GridSearchCV} (scoring: Macro-F1) inside \texttt{Z\_train}:
+\begin{itemize}
+    \item \textbf{Stage 1 (Coarse, 4,000 samples):} $C \in \{1, 3, 10, 30, 100\}$ and $\gamma \in \{0.05, 0.1, 0.25, \text{scale}, 1.0, 2.0\}$ (90 fits).
+    \item \textbf{Stage 2 (Refine, 9,000 samples):} $C \in \{5, 10, 20\}$ and $\gamma \in \{0.3683, 0.5262, 0.6841\}$ centered around the exact \texttt{gamma='scale'} value $1/(381 \times 0.004988) = 0.5262$ (27 fits).
+\end{itemize}
+
+\subsubsection{Double-Scaling Diagnosis}
+An initial integration draft applied a second \texttt{StandardScaler} after PCA. Equalizing the variance of all 381 PCA components amplified trailing noise dimensions and compressed leading signal components, dropping test accuracy from 61.84\% to 48.08\% ($-13.76$ percentage points). Removing the redundant scaler and correcting the Stage-2 $\gamma$ center restored full performance.
+
+\subsection{Convolutional Transfer Learning: ResNet50}
+We use ImageNet-pretrained ResNet50~\cite{he2016deep} (23.60M parameters) with global average pooling, dropout, and a 45-class linear classifier on $224 \times 224$ inputs. Training follows a two-phase schedule:
+\begin{itemize}
+    \item \textbf{Phase 1 (Head Warmup):} The backbone weights and BatchNorm running statistics are frozen while training the classification head ($\text{lr}=10^{-3}$).
+    \item \textbf{Phase 2 (Fine-Tuning):} Backbone layers are unfrozen and trained with AdamW, cosine or plateau learning-rate decay, data augmentation (random resized crop, horizontal/vertical flips, and photometric jitter), and label smoothing ($0.1$).
+\end{itemize}
+In the unified TensorFlow/Keras pipeline~\cite{abadi2016tensorflow}, we compare full-backbone fine-tuning (dropout $0.3$, $\text{lr}=10^{-4}$) against a regularized partial-unfreeze configuration from \texttt{conv4\_block1\_out} onward (dropout $0.45$, cosine decay from $8\times 10^{-5}$, label smoothing $0.1$).
+
+\subsection{Vision Transformer: ViT-B/16 with MLflow Tracking}
+We fine-tune \texttt{google/vit-base-patch16-224}~\cite{dosovitskiy2021image} (85.83M parameters, 12 transformer encoder blocks, $14 \times 14$ grid of $16 \times 16$ patches, input normalized to $[-1, 1]$). Two strategies are compared:
+\begin{enumerate}
+    \item \textbf{Full Fine-Tuning (100\% parameters, 85.83M):} All blocks updated with AdamW ($\text{lr}=3\times 10^{-5}$, weight decay $0.05$, cosine schedule).
+    \item \textbf{Partial Fine-Tuning (16.6\% parameters, 14.21M):} Patch embeddings and encoder blocks $0\text{--}9$ are frozen; only the final two encoder blocks ($10\text{--}11$), final LayerNorm, and classifier head are trained ($\text{lr}=10^{-4}$).
+\end{enumerate}
+In the unified TensorFlow notebook, all ViT hyperparameters, per-epoch metrics, learning curves, and final test scores are logged to MLflow backed by DagsHub.
+
+\subsection{TensorFlow Grad-CAM and Pepper's Ghost Deployment}
+To verify spatial grounding, we implemented a pure-TensorFlow Grad-CAM module (\texttt{gradcam\_utils.py}) using \texttt{tf.GradientTape}:
+\begin{itemize}
+    \item For \textbf{ResNet50}, gradients are computed with respect to \texttt{conv5\_block3\_out} ($7 \times 7 \times 2048$).
+    \item For \textbf{ViT-B/16}, activations and gradients are captured at the input tensor $h \in \mathbb{R}^{B \times 197 \times 768}$ to the final encoder block (\texttt{encoder.layer[-1]}). Capturing $h$ before the final self-attention block is critical: because the classifier reads only the CLS token at index 0, differentiating after the final block yields zero gradients on the 196 spatial patch tokens. Dropping index 0 and reshaping to $14 \times 14 \times 768$ recovers a 2D class-discriminative saliency map.
+\end{itemize}
+For interactive demonstration, a standalone FastAPI server loads saved artifacts independently of training, exposes classification and Grad-CAM endpoints, and renders 36-angle 3D elevation surfaces (where Grad-CAM intensity drives surface height and \texttt{turbo} colormap blending) projected into four mirrored views ($0^\circ, 90^\circ, 180^\circ, 270^\circ$) for a four-sided $45^\circ$ Pepper's Ghost pyramid on an iPad browser.
+
+% ==============================================================================
+\section{Experimental Results}
+% ==============================================================================
+\subsection{SVM Preprocessing Ablations}
+Table~\ref{tab:svm_ablation} summarizes the validation ablations (trained on a 30\% stratified subset with fixed $C=10$, $\gamma=\text{scale}$). Block weighting produced the largest gain (+11.94 percentage points over scaling alone), while PCA preserved accuracy while reducing dimensionality by 79\% ($1,812 \rightarrow 381$). Image-size ablations on 1,500 validation images showed $128 \times 128$ grayscale HOG (50.27\%) within 0.40\% of $256 \times 256$ grayscale (50.67\%) at a fraction of the computational cost.
+
+\begin{table}[t]
+\centering
+\caption{SVM Preprocessing Ablation Study (30\% Train Subset, Full Validation Set of 4,725 Images)}
+\label{tab:svm_ablation}
+\begin{tabular}{@{}lc@{}}
+\toprule
+Preprocessing Configuration & Val. Acc. (\%) \\
+\midrule
+HOG only & 29.19 \\
+HOG + Color (no scaling) & 32.30 \\
+HOG + Color + StandardScaler + PCA & 37.99 \\
+HOG + Color + StandardScaler & 38.35 \\
+Color histogram only & 44.11 \\
+HOG + Color + Scaler + Block Weights (no PCA) & 50.29 \\
+\textbf{HOG + Color + Scaler + Block Weights + PCA (Ours)} & \textbf{50.84} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Overall Model Comparison on Held-Out Test Set}
+Table~\ref{tab:main_results} reports the benchmark results across all model families on the identical 4,725-image test split. Two-stage grid search improved the RBF-SVM by +3.94\% test accuracy over the untuned default ($C=1.0$), confirming $C=10.0, \gamma=0.5262$ as the local optimum of the searched grid. Moving from handcrafted descriptors to pretrained deep representations yielded a +34 to +35 percentage point jump in both Accuracy and Macro-F1.
+
+\begin{table*}[t]
+\centering
+\caption{Unified Test Set Comparison on NWPU-RESISC45 (4,725 Test Images, 45 Classes)}
+\label{tab:main_results}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Model Configuration & Trainable Params & Val. Acc. & Test Acc. & Macro Prec. & Macro Rec. & Macro-F1 \\
+\midrule
+SVM RBF (Default: $C=1.0$, scale) & -- & 0.5699 & 0.5790 & 0.5865 & 0.5790 & 0.5769 \\
+SVM RBF (Tuned: $C=10.0, \gamma=0.5262$) & -- & 0.6047 & 0.6184 & 0.6190 & 0.6184 & 0.6155 \\
+\midrule
+ResNet50 (Reference 2-Phase, PyTorch) & 23.60M (100\%) & 0.9637$^\dagger$ & 0.9623 & 0.9626 & 0.9623 & 0.9622 \\
+ResNet50 (Unified TF Pipeline, Tuned) & 23.68M & 0.9589 & 0.9583 & 0.9588 & 0.9583 & 0.9583 \\
+\midrule
+ViT-B/16 (Last 2 Blocks + Head, 16.6\%) & 14.21M (16.6\%) & 0.9580 & 0.9606 & 0.9607 & 0.9606 & 0.9605 \\
+ViT-B/16 (Full Fine-Tune, Reference) & 85.83M (100\%) & 0.9680 & \textbf{0.9693} & \textbf{0.9697} & \textbf{0.9693} & \textbf{0.9692} \\
+ViT-B/16 (Unified TF + MLflow Best) & 85.83M & 0.961 & 0.9577 & 0.9585 & 0.9577 & 0.9577 \\
+\bottomrule
+\multicolumn{7}{l}{\footnotesize $^\dagger$Best validation Macro-F1 reported in \texttt{RESNET50/ReSnet50/results.json}; Top-5 test accuracy = 0.9964.}
+\end{tabular}
+\end{table*}
+
+\subsection{Efficiency vs. Accuracy Trade-Off in ViT}
+Unfreezing only the last two transformer blocks plus the final LayerNorm and classifier head reduced trainable parameters by 83.4\% ($85.83\text{M} \rightarrow 14.21\text{M}$) and cut per-epoch training time on a Tesla T4 GPU by more than half ($\sim 190\text{~s} \rightarrow \sim 88\text{~s}$), while sacrificing only 0.87 percentage points in test accuracy (96.93\% vs. 96.06\%). This indicates that the lower ten ImageNet-pretrained transformer blocks transfer strongly to overhead satellite textures, with full fine-tuning primarily benefiting fine-grained architectural distinctions.
+
+\subsection{ResNet50 Hyperparameter and Augmentation Sensitivity}
+Controlled 15-epoch validation experiments on ResNet50 (Table~\ref{tab:resnet_exp}) showed that doubling backbone learning rates (Exp.~A: 0.9635 val F1), increasing regularization (Exp.~B: dropout 0.5, weight decay $10^{-2}$, 0.9616 val F1), and switching from random resized crop to resize-and-crop (0.9637 val F1) all fell within $\pm 0.0023$ of the reference (0.9614). Restricting augmentation to horizontal/vertical flips only widened the train--validation gap from 0.0303 to 0.0397 and slightly lowered validation F1 to 0.9580.
+
+\begin{table}[t]
+\centering
+\caption{ResNet50 Controlled Validation Experiments (15 Epochs)}
+\label{tab:resnet_exp}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Experiment & Val. F1 & Val. Acc. & Train$-$Val Gap \\
+\midrule
+\texttt{baseline\_15} (RRC, drop 0.3) & 0.9614 & 0.9615 & 0.0303 \\
+Exp. A (backbone LR $\times 2$) & 0.9635 & 0.9636 & 0.0297 \\
+Exp. B (WD $10^{-2}$, drop 0.5) & 0.9616 & 0.9617 & 0.0224 \\
+\texttt{aug\_resize\_crop} & 0.9637 & 0.9638 & 0.0287 \\
+\texttt{aug\_flips\_only} & 0.9580 & 0.9579 & 0.0397 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Per-Class Error Analysis and Grad-CAM}
+Table~\ref{tab:per_class} compares the five weakest test classes across model families. The RBF-SVM performed strongly on color- and texture-distinct natural classes (\textit{chaparral} 0.96, \textit{island} 0.90, \textit{sea\_ice} 0.89, \textit{meadow} 0.86) but struggled on man-made structures with overlapping roof and pavement textures (\textit{tennis\_court} 0.356, \textit{palace} 0.357, \textit{basketball\_court} 0.380), with top confusions between \textit{freeway}$\rightarrow$\textit{railway} (17 errors), \textit{ship}$\rightarrow$\textit{harbor} (15), and \textit{church}$\leftrightarrow$\textit{commercial\_area} (14 each way).
+
+Deep models resolved most road/water confusions (\textit{airplane}, \textit{beach}, \textit{circular\_farmland}, and \textit{sea\_ice} all reached $\ge 0.99$ F1), yet the hardest residual errors remained concentrated in the same semantically overlapping urban categories: \textit{church}, \textit{palace}, and \textit{medium\_residential}.
+
+\begin{table*}[t]
+\centering
+\caption{Five Weakest Test Classes (F1-Score) by Model Family}
+\label{tab:per_class}
+\begin{tabular}{@{}lclclc@{}}
+\toprule
+\multicolumn{2}{c}{SVM RBF (Tuned)} & \multicolumn{2}{c}{ResNet50 (Ref.)} & \multicolumn{2}{c}{ViT-B/16 (Unified TF)} \\
+Class & F1 & Class & F1 & Class & F1 \\
+\midrule
+\texttt{tennis\_court} & 0.356 & \texttt{church} & 0.850 & \texttt{church} & 0.852 \\
+\texttt{palace} & 0.357 & \texttt{palace} & 0.870 & \texttt{palace} & 0.870 \\
+\texttt{basketball\_court} & 0.380 & \texttt{medium\_residential} & 0.902 & \texttt{medium\_residential} & 0.889 \\
+\texttt{airport} & 0.407 & \texttt{terrace} & 0.907 & \texttt{wetland} & 0.909 \\
+\texttt{commercial\_area} & 0.452 & \texttt{railway\_station} & 0.911 & \texttt{dense\_residential} & 0.914 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Fig.~\ref{fig:comparison} summarizes test performance across all three families in the unified TensorFlow pipeline, and Figs.~\ref{fig:gradcam_ok}--\ref{fig:gradcam_err} compare ResNet50 and ViT Grad-CAM attention maps on representative correct and misclassified scenes.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/final_model_comparison.png}
+\caption{Test Accuracy, Macro-F1, and Weighted-F1 comparison across SVM (RBF Tuned), ResNet50 (TF), and ViT-B/16 (TF).}
+\label{fig:comparison}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/gradcam_correct.png}
+\caption{Side-by-side TensorFlow Grad-CAM comparison of ResNet50 and ViT-B/16 on correctly classified test scenes.}
+\label{fig:gradcam_ok}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/gradcam_wrong.png}
+\caption{Side-by-side TensorFlow Grad-CAM comparison of ResNet50 and ViT-B/16 on misclassified ViT test scenes.}
+\label{fig:gradcam_err}
+\end{figure*}
+
+% ==============================================================================
+\section{Discussion and Limitations}
+% ==============================================================================
+Three practical conclusions emerge from our experiments:
+\begin{enumerate}
+    \item \textbf{Feature representation dominates tuning:} Careful SVM tuning added +3.94\% accuracy, whereas switching from handcrafted features to pretrained deep backbones added over +34 percentage points.
+    \item \textbf{Model selection depends on compute budget:} Full fine-tuning of ViT-B/16 achieved the highest accuracy (96.93\%), but ResNet50 (96.23\%, 23.6M params) and partially fine-tuned ViT-B/16 (96.06\%, 14.2M trainable params) offer substantially lower training and memory footprints within 0.7--0.9 percentage points.
+    \item \textbf{Shared error floor:} The persistence of \textit{church}/\textit{palace} and \textit{dense}/\textit{medium\_residential} errors across SVM, ResNet50, and ViT suggests genuine visual ambiguity in single-scale $256 \times 256$ overhead crops rather than a single-architecture flaw.
+\end{enumerate}
+
+\textbf{Limitations:} Results are reported on a single train/val/test split and a single random seed ($\text{seed}=42$); at 96--97\% accuracy on 4,725 test images, the binomial standard error is roughly $\pm 0.25\%$, so small differences between deep variants should be interpreted cautiously. Multi-seed runs and cross-dataset evaluation (e.g., AID or EuroSAT) remain future work.
+
+% ==============================================================================
+\section{Conclusion}
+% ==============================================================================
+We presented a unified, leakage-controlled comparison of RBF-SVM, ResNet50, and ViT-B/16 on the 45-class NWPU-RESISC45 benchmark, supported by TensorFlow Grad-CAM interpretability, MLflow/DagsHub experiment tracking, and a standalone FastAPI Pepper's Ghost holographic display. Pretrained deep architectures outperformed handcrafted HOG+color features by more than 34 percentage points in Macro-F1, with full ViT-B/16 fine-tuning achieving the top score (96.93\%) and ResNet50 alongside partial ViT fine-tuning providing competitive, lower-cost alternatives.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
