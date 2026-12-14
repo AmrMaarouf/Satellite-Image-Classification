@@ -109,11 +109,13 @@ class GradCAM:
         # Run up to the penultimate encoder block so gradients w.r.t. patch tokens are non-zero
         h = self.model.vit.embeddings(x, training=False)
         for layer in self.model.vit.encoder.layer[:-1]:
-            h = layer(h, training=False)[0]
+            h = layer(h, head_mask=None, output_attentions=False, training=False)[0]
 
         with tf.GradientTape() as tape:
             tape.watch(h)
-            last_hidden = self.model.vit.encoder.layer[-1](h, training=False)[0]
+            last_hidden = self.model.vit.encoder.layer[-1](
+                h, head_mask=None, output_attentions=False, training=False
+            )[0]
             seq_out = self.model.vit.layernorm(last_hidden)
             logits = self.model.classifier(seq_out[:, 0, :])
             probs = tf.nn.softmax(logits, axis=-1)
